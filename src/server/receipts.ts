@@ -169,7 +169,39 @@ export async function renderReceiptPdf(params: {
   return createImagePdf({ jpeg, pointWidth, pointHeight });
 }
 
+/**
+ * A merchant types their business name, and it ends up in a mail header, so
+ * it is cleaned before it goes anywhere near one: control characters (a CR/LF
+ * would let a name inject headers), quotes, backslashes and angle brackets
+ * (they would break out of the quoted display name) are dropped, whitespace
+ * is collapsed, and it is capped so a long name can't swamp a mail client.
+ */
+function cleanBusinessName(value: string) {
+  return value
+    .replace(/[\u0000-\u001f\u007f"\\<>]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60)
+    .trim();
+}
+
+/**
+ * Payers are the merchant's customers, so what lands in their inbox says who
+ * they paid: the merchant's name as the sender and in the subject. The
+ * address stays whatever EMAIL_FROM is verified for with Resend — only the
+ * display name changes, so deliverability and DMARC alignment are untouched.
+ * Merchant-facing mail (payout, refund, wallet notices) is from Linq to the
+ * merchant and keeps Linq's own name.
+ */
+function emailBranding(audience: "payer" | "merchant", merchant: MerchantRecord, headline: string) {
+  const name = audience === "payer" ? cleanBusinessName(merchant.businessName) : "";
+  if (!name) return { from: env.EMAIL_FROM, subject: `Linq: ${headline}` };
+  const address = (env.EMAIL_FROM.match(/<([^>]+)>/)?.[1] ?? env.EMAIL_FROM).trim();
+  return { from: `"${name}" <${address}>`, subject: `${name}: ${headline}` };
+}
+
 async function sendResendEmail(input: {
+  from: string;
   to: string;
   subject: string;
   html: string;
@@ -196,7 +228,7 @@ async function sendResendEmail(input: {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      from: env.EMAIL_FROM,
+      from: input.from,
       to: [input.to],
       subject: input.subject,
       html: input.html,
@@ -228,7 +260,7 @@ export async function createAndSendReceipt(params: {
     if (existing) return existing;
   }
   const copy = statusCopy(params.kind);
-  const subject = `Linq: ${copy.headline}`;
+  const { from, subject } = emailBranding(params.audience, params.merchant, copy.headline);
   const filename = `${receiptNumber(params.kind, params.order?.id ?? params.walletIncoming?.id ?? makeSlug("notice"))}.pdf`;
   // Rendered outside the retry-relevant part of the try so a render that
   // succeeds but a send that fails still leaves something to inspect below.
@@ -237,6 +269,7 @@ export async function createAndSendReceipt(params: {
   try {
     [html, pdf] = await Promise.all([renderReceiptHtml(params), renderReceiptPdf(params)]);
     const delivery = await sendResendEmail({
+      from,
       to: params.recipientEmail,
       subject,
       html,
