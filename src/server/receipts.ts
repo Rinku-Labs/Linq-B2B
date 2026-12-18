@@ -187,7 +187,8 @@ function cleanBusinessName(value: string) {
 
 /**
  * Payers are the merchant's customers, so what lands in their inbox says who
- * they paid: the merchant's name as the sender and in the subject. The
+ * they paid: "<merchant> via Linq" as the sender, the merchant's name in the
+ * subject, and replies routed to the merchant. The
  * address stays whatever EMAIL_FROM is verified for with Resend — only the
  * display name changes, so deliverability and DMARC alignment are untouched.
  * Merchant-facing mail (payout, refund, wallet notices) is from Linq to the
@@ -195,13 +196,21 @@ function cleanBusinessName(value: string) {
  */
 function emailBranding(audience: "payer" | "merchant", merchant: MerchantRecord, headline: string) {
   const name = audience === "payer" ? cleanBusinessName(merchant.businessName) : "";
-  if (!name) return { from: env.EMAIL_FROM, subject: `Linq: ${headline}` };
+  if (!name) return { from: env.EMAIL_FROM, subject: `Linq: ${headline}`, replyTo: undefined };
   const address = (env.EMAIL_FROM.match(/<([^>]+)>/)?.[1] ?? env.EMAIL_FROM).trim();
-  return { from: `"${name}" <${address}>`, subject: `${name}: ${headline}` };
+  // "via Linq" keeps the sender honest: the name is whatever the merchant
+  // registered, so it must never read as the brand itself. Replies go to the
+  // merchant, who the payer actually paid; noreply@ would swallow them.
+  return {
+    from: `"${name} via Linq" <${address}>`,
+    subject: `${name}: ${headline}`,
+    replyTo: merchant.businessEmail || undefined,
+  };
 }
 
 async function sendResendEmail(input: {
   from: string;
+  replyTo?: string;
   to: string;
   subject: string;
   html: string;
@@ -229,6 +238,7 @@ async function sendResendEmail(input: {
     },
     body: JSON.stringify({
       from: input.from,
+      ...(input.replyTo ? { reply_to: input.replyTo } : {}),
       to: [input.to],
       subject: input.subject,
       html: input.html,
@@ -260,7 +270,7 @@ export async function createAndSendReceipt(params: {
     if (existing) return existing;
   }
   const copy = statusCopy(params.kind);
-  const { from, subject } = emailBranding(params.audience, params.merchant, copy.headline);
+  const { from, subject, replyTo } = emailBranding(params.audience, params.merchant, copy.headline);
   const filename = `${receiptNumber(params.kind, params.order?.id ?? params.walletIncoming?.id ?? makeSlug("notice"))}.pdf`;
   // Rendered outside the retry-relevant part of the try so a render that
   // succeeds but a send that fails still leaves something to inspect below.
@@ -270,6 +280,7 @@ export async function createAndSendReceipt(params: {
     [html, pdf] = await Promise.all([renderReceiptHtml(params), renderReceiptPdf(params)]);
     const delivery = await sendResendEmail({
       from,
+      replyTo,
       to: params.recipientEmail,
       subject,
       html,
